@@ -78,12 +78,12 @@ flowchart TD
 ### Garantia 1 — Quem decide acesso é a política
 - **Onde está no código:**
   - `esteira/politica.py`: `gerar_email` (linhas 22–35), `carregar_politica` (linhas 38–41) e `calcular_plano_admissao` (linhas 48–95).
-  - `esteira/workflow/nos.py`: nó `aplicar_politica` (linhas 376–389).
+  - `esteira/workflow/nos.py`: nó `aplicar_politica` (linhas 388–401).
 - **Por que não depende do modelo:** o `agente_interpretador` só pode produzir `{tipo, pessoa, time, cargo, nivel}` (`PedidoExtraido`). O cálculo dos três blocos (`todos`, `por_time[time]`, `por_nivel[nivel]`), a separação de `sensiveis` e a formação do e-mail ocorrem em Python puro a partir de `dados/politica.json`, sem importar nada de `nimbus/`.
 
 ### Garantia 2 — Nada sensível sem o gestor
 - **Onde está no código:**
-  - `esteira/workflow/nos.py`: nós `avaliar_sensiveis` (linhas 438–478) e `provisionar_sensiveis` (linhas 480–514).
+  - `esteira/workflow/nos.py`: nós `avaliar_sensiveis` (linhas 450–490) e `provisionar_sensiveis` (linhas 492–526).
   - `esteira/runtime.py`: `_extrair_pendencias_abertas` (linhas 50–75), `SqliteSessionService` em `EsteiraRuntime.__init__` (linhas 144–180) e validação `409` + retomada em `responder_pendencia` (linhas 282–335).
 - **Por que não depende do modelo:** o ramo `avaliar_sensiveis` só libera `provisionar_sensiveis` quando recebe `{"aprovado": true}` via `RequestInput` retomado pelo `Runner`, enquanto os quatro ramos não sensíveis executam em paralelo. O estado do workflow fica persistido em `var/sessoes.db` e `var/esteira.db`, sobrevivendo ao reinício da API; qualquer reenvio ou `pendencia_id` inválido é rejeitado com `409 Conflict` antes de acionar o `Runner`.
 
@@ -101,7 +101,7 @@ flowchart TD
 ### Garantia 5 — Desligamento não deixa sobra
 - **Onde está no código:**
   - `esteira/politica.py`: `listar_recursos_politica` (linhas 98–120), coletando a união de todos os times do GitHub e canais de chat presentes na política (inclusive sensíveis).
-  - `esteira/workflow/nos.py`: `preparar_desligamento` e nós paralelos `revogar_email`, `revogar_github`, `revogar_chat`, `revogar_nuvem` com `RETRY_SISTEMAS` (linhas 550–653).
+  - `esteira/workflow/nos.py`: `preparar_desligamento` e nós paralelos `revogar_email`, `revogar_github`, `revogar_chat`, `revogar_nuvem` com `RETRY_SISTEMAS` (linhas 562–685).
   - `esteira/clientes/nimbus_client.py`: `revogar_email`, `revogar_time_github`, `revogar_canal_chat`, `listar_atribuicoes_nuvem` e `revogar_atribuicao_nuvem` (linhas 332–501).
 - **Por que não depende do modelo:** após confirmar o colaborador via MCP (`consultar_colaborador`), o desligamento consulta o estado real daquele e-mail nos quatro sistemas e revoga exclusivamente os vínculos dessa pessoa, insistindo automaticamente via `RetryConfig` em caso de indisponibilidade (`503`/`504`) sem tocar em nenhum outro colaborador.
 

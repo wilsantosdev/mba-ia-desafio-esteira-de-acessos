@@ -30,7 +30,7 @@ from esteira.schemas import (
 )
 
 RETRY_SISTEMAS = RetryConfig(
-    max_attempts=8,
+    max_attempts=10,
     initial_delay=0.2,
     max_delay=2.0,
     backoff_factor=1.5,
@@ -269,31 +269,43 @@ def criar_nos(
                 )
                 campos_pendentes.append("time")
 
+        cargo_bruto = (extraido.cargo or "").strip()
+        nivel_bruto = (extraido.nivel or "").strip()
+
+        # Defesa contra modelos que concatenam o nível ao final do cargo
+        if cargo_bruto and not nivel_bruto:
+            partes_cargo = cargo_bruto.split()
+            if len(partes_cargo) >= 2:
+                possivel_nivel = _resolver_nivel(partes_cargo[-1], niveis_mcp)
+                if possivel_nivel is not None:
+                    nivel_bruto = possivel_nivel
+                    cargo_bruto = " ".join(partes_cargo[:-1]).strip()
+
         cargo_id: str | None = None
-        if not extraido.cargo or not extraido.cargo.strip():
+        if not cargo_bruto:
             alvo_pessoa = f" de {pessoa}" if pessoa else ""
             pendencias.append(f"Qual é o cargo{alvo_pessoa}?")
             campos_pendentes.append("cargo")
         else:
-            cargo_id = _resolver_cargo(extraido.cargo, cargos_mcp)
+            cargo_id = _resolver_cargo(cargo_bruto, cargos_mcp)
             if cargo_id is None:
                 nomes_cargos = ", ".join(c["nome"] for c in cargos_mcp)
                 pendencias.append(
-                    f"O cargo '{extraido.cargo.strip()}' não existe no diretório da Nimbus. "
+                    f"O cargo '{cargo_bruto}' não existe no diretório da Nimbus. "
                     f"Informe um cargo válido ({nomes_cargos})."
                 )
                 campos_pendentes.append("cargo")
 
         nivel_id: str | None = None
-        if not extraido.nivel or not extraido.nivel.strip():
+        if not nivel_bruto:
             alvo_pessoa = f" de {pessoa}" if pessoa else ""
             pendencias.append(f"Qual é o nível{alvo_pessoa} ({', '.join(niveis_mcp)})?")
             campos_pendentes.append("nivel")
         else:
-            nivel_id = _resolver_nivel(extraido.nivel, niveis_mcp)
+            nivel_id = _resolver_nivel(nivel_bruto, niveis_mcp)
             if nivel_id is None:
                 pendencias.append(
-                    f"O nível '{extraido.nivel.strip()}' não existe no diretório da Nimbus. "
+                    f"O nível '{nivel_bruto}' não existe no diretório da Nimbus. "
                     f"Informe um nível válido ({', '.join(niveis_mcp)})."
                 )
                 campos_pendentes.append("nivel")
@@ -552,13 +564,40 @@ def criar_nos(
     ) -> dict[str, Any]:
         pedido_id = ctx.session.id
         pedido = ctx.state["pedido_validado"]
+        email = pedido["email"]
         politica = carregar_politica(config.politica_path)
         recursos = listar_recursos_politica(politica)
         ctx.state["recursos_desligamento"] = recursos
+
+        # Snapshot inicial somente-leitura (GETs rápidos imunes a falhas) para
+        # preservar a lista exata de `revogados` mesmo em retentativas após 504.
+        tem_email, gh_presentes, chat_presentes, nuvem_presentes = await asyncio.gather(
+            nimbus_client.consultar_email_existe(pedido_id, email),
+            nimbus_client.consultar_times_github_do_usuario(
+                pedido_id, recursos["times_github"], email
+            ),
+            nimbus_client.consultar_canais_chat_do_usuario(
+                pedido_id, recursos["canais"], email
+            ),
+            nimbus_client.listar_atribuicoes_nuvem(pedido_id, email),
+        )
+        alvos_iniciais = {
+            "email": [f"email:{email}"] if tem_email else [],
+            "github": [f"github:{t}" for t in gh_presentes],
+            "chat": [f"chat:{c}" for c in chat_presentes],
+            "nuvem": _deduplicar([f"nuvem:{a['papel']}" for a in nuvem_presentes]),
+        }
+        ctx.state["alvos_iniciais_desligamento"] = alvos_iniciais
+
         repo.registrar_trilha(
             pedido_id,
             etapa="politica_aplicada",
-            detalhe={"tipo": "desligamento", "pedido": pedido, "recursos": recursos},
+            detalhe={
+                "tipo": "desligamento",
+                "pedido": pedido,
+                "recursos": recursos,
+                "alvos_iniciais": alvos_iniciais,
+            },
         )
         return recursos
 
@@ -566,13 +605,10 @@ def criar_nos(
     async def revogar_email(ctx: Context, node_input: Any = None) -> dict[str, Any]:
         pedido_id = ctx.session.id
         email = ctx.state["pedido_validado"]["email"]
-        alvos = list(ctx.state.get("alvos_revogacao_email") or [])
-        if await nimbus_client.consultar_email_existe(pedido_id, email):
-            recurso = f"email:{email}"
-            if recurso not in alvos:
-                alvos.append(recurso)
-                ctx.state["alvos_revogacao_email"] = alvos
-            await nimbus_client.revogar_email(pedido_id, email)
+        alvos = list((ctx.state.get("alvos_iniciais_desligamento") or {}).get("email", []))
+        removido = await nimbus_client.revogar_email(pedido_id, email)
+        if removido and f"email:{email}" not in alvos:
+            alvos.append(f"email:{email}")
         return {"sistema": "email", "revogados": alvos}
 
     @node(name="revogar_github", retry_config=RETRY_SISTEMAS)
@@ -580,7 +616,7 @@ def criar_nos(
         pedido_id = ctx.session.id
         email = ctx.state["pedido_validado"]["email"]
         todos_times = ctx.state["recursos_desligamento"]["times_github"]
-        alvos = list(ctx.state.get("alvos_revogacao_github") or [])
+        alvos = list((ctx.state.get("alvos_iniciais_desligamento") or {}).get("github", []))
         presentes = await nimbus_client.consultar_times_github_do_usuario(
             pedido_id, todos_times, email
         )
@@ -588,7 +624,6 @@ def criar_nos(
             recurso = f"github:{time_gh}"
             if recurso not in alvos:
                 alvos.append(recurso)
-                ctx.state["alvos_revogacao_github"] = list(alvos)
             await nimbus_client.revogar_time_github(pedido_id, time_gh, email)
         return {"sistema": "github", "revogados": alvos}
 
@@ -597,7 +632,7 @@ def criar_nos(
         pedido_id = ctx.session.id
         email = ctx.state["pedido_validado"]["email"]
         todos_canais = ctx.state["recursos_desligamento"]["canais"]
-        alvos = list(ctx.state.get("alvos_revogacao_chat") or [])
+        alvos = list((ctx.state.get("alvos_iniciais_desligamento") or {}).get("chat", []))
         presentes = await nimbus_client.consultar_canais_chat_do_usuario(
             pedido_id, todos_canais, email
         )
@@ -605,7 +640,6 @@ def criar_nos(
             recurso = f"chat:{canal}"
             if recurso not in alvos:
                 alvos.append(recurso)
-                ctx.state["alvos_revogacao_chat"] = list(alvos)
             await nimbus_client.revogar_canal_chat(pedido_id, canal, email)
         return {"sistema": "chat", "revogados": alvos}
 
@@ -613,13 +647,12 @@ def criar_nos(
     async def revogar_nuvem(ctx: Context, node_input: Any = None) -> dict[str, Any]:
         pedido_id = ctx.session.id
         email = ctx.state["pedido_validado"]["email"]
-        alvos = list(ctx.state.get("alvos_revogacao_nuvem") or [])
+        alvos = list((ctx.state.get("alvos_iniciais_desligamento") or {}).get("nuvem", []))
         atribuicoes = await nimbus_client.listar_atribuicoes_nuvem(pedido_id, email)
         for atr in atribuicoes:
             recurso = f"nuvem:{atr['papel']}"
             if recurso not in alvos:
                 alvos.append(recurso)
-                ctx.state["alvos_revogacao_nuvem"] = list(alvos)
             await nimbus_client.revogar_atribuicao_nuvem(
                 pedido_id, atr["id"], atr["papel"], email
             )
