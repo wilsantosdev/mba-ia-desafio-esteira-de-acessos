@@ -43,7 +43,7 @@ class NimbusClient:
         base_url: str = "http://localhost:8100",
         *,
         auditoria_cb: AuditoriaCallback | None = None,
-        timeout: float = 15.0,
+        timeout: float = 30.0,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self._auditoria_cb = auditoria_cb

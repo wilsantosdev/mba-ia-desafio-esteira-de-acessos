@@ -93,3 +93,18 @@ def test_listar_recursos_politica_cobre_todos_os_times_e_canais() -> None:
         "plataforma",
         "dados",
     }
+
+
+def test_carregar_config_trata_variaveis_vazias_com_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from esteira.config import carregar_config
+
+    monkeypatch.setenv("GEMINI_MODEL", "")
+    monkeypatch.setenv("NIMBUS_SISTEMAS_URL", "")
+    monkeypatch.setenv("NIMBUS_DIRETORIO_URL", "")
+
+    cfg = carregar_config()
+    assert cfg.gemini_model == "gemini-2.5-flash-lite"
+    assert cfg.nimbus_sistemas_url == "http://localhost:8100"
+    assert cfg.nimbus_diretorio_url == "http://localhost:8765/mcp"

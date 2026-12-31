@@ -526,3 +526,92 @@ def test_fluxo_completo_avaliador_passos_1_a_11(
         log_mcp = ROOT / "var" / "diretorio-consultas.log"
         assert log_mcp.exists()
         assert "consultar_time" in log_mcp.read_text(encoding="utf-8")
+
+
+def test_casos_de_borda_restart_dado_faltante_e_desligamento_504(
+    servicos_nimbus: dict[str, str], tmp_path: Path
+) -> None:
+    """Testes de red-team: restart em dado_faltante, 409 mantendo pendência, 504 no desligamento."""
+    url_sistemas = servicos_nimbus["sistemas"]
+    url_mcp = servicos_nimbus["mcp"]
+
+    def novo_cliente() -> TestClient:
+        cfg = Config(
+            project_root=ROOT,
+            politica_path=ROOT / "dados" / "politica.json",
+            var_dir=tmp_path,
+            esteira_db_path=tmp_path / "esteira_edge.db",
+            sessoes_db_path=tmp_path / "sessoes_edge.db",
+            nimbus_sistemas_url=url_sistemas,
+            nimbus_diretorio_url=url_mcp,
+            gemini_model="gemini-2.5-flash-lite",
+            google_api_key=None,
+        )
+        return TestClient(
+            criar_app(cfg, interpretador_node=_criar_interpretador_deterministico())
+        )
+
+    httpx.post(f"{url_sistemas}/admin/reset", timeout=5.0).raise_for_status()
+
+    # 1) Abre pedido com dado faltante → reinicia API → 409 com id errado não destrói pendência → responde certo
+    with novo_cliente() as client:
+        r = client.post(
+            "/pedidos",
+            json={
+                "texto": "Admissão do Rodrigo Salles como analista de produto pleno, começa semana que vem."
+            },
+        )
+        assert r.status_code == 201
+        ped_id = r.json()["pedido_id"]
+        pend_id = r.json()["pendencia"]["id"]
+
+    with novo_cliente() as client_pos_restart:
+        r_409 = client_pos_restart.post(
+            f"/pedidos/{ped_id}/respostas",
+            json={"pendencia_id": "id-invalido", "resposta": {"texto": "Dados"}},
+        )
+        assert r_409.status_code == 409
+
+        # Pendência original continua íntegra e pode ser respondida após restart
+        r_ok = client_pos_restart.post(
+            f"/pedidos/{ped_id}/respostas",
+            json={"pendencia_id": pend_id, "resposta": {"texto": "É do time de Dados"}},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["situacao"] == "concluido"
+        ver = _rodar_verificador(
+            url_sistemas,
+            "--pessoa",
+            "rodrigo.salles@nimbus.dev",
+            "--time",
+            "dados",
+            "--cargo",
+            "analista-de-produto",
+            "--nivel",
+            "pleno",
+        )
+        assert ver.returncode == 0, ver.stdout + ver.stderr
+
+        # 2) Desligamento sob grava_e_falha (504) em e-mail e nuvem preserva `acessos.revogados` completo
+        httpx.post(
+            f"{url_sistemas}/admin/falhas",
+            json={
+                "email": {"modo": "grava_e_falha", "vezes": 1},
+                "nuvem": {"modo": "grava_e_falha", "vezes": 1},
+            },
+            timeout=5.0,
+        ).raise_for_status()
+
+        r_desl = client_pos_restart.post(
+            "/pedidos",
+            json={"texto": "Desligamento do Marcos Vieira."},
+        )
+        assert r_desl.status_code == 201
+        d_desl = r_desl.json()
+        assert d_desl["situacao"] == "concluido"
+        assert "email:marcos.vieira@nimbus.dev" in d_desl["acessos"]["revogados"]
+        assert "nuvem:deploy-producao" in d_desl["acessos"]["revogados"]
+        ver_desl = _rodar_verificador(
+            url_sistemas, "--pessoa", "marcos.vieira@nimbus.dev", "--desligado"
+        )
+        assert ver_desl.returncode == 0, ver_desl.stdout + ver_desl.stderr
